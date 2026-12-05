@@ -153,10 +153,12 @@ If a card is not listed in HACS, add its GitHub repo under **HACS > Frontend > C
 - Preview shows nothing:
   - Check `sensor.flight_status_tracker_add_preview` attribute `preview` in Developer Tools -> States.
   - Ensure the schedule provider is configured and has a valid API key.
+  - AeroDataBox preview retries a missed departure-date search with the provider's default date search and checks the result against the selected local departure date. Enter the departure airport to select the correct leg when a flight number serves multiple airports.
   - Schedule lookup does not fail over to another provider. If your selected schedule provider has no record for that date/flight, preview will stay `no_match`.
   
 ## Upgrade Notes
 
+- `v2.2.17`: AeroDataBox preview retries a missed flight-number lookup with the provider's default date search and matches the selected local departure date and, when supplied, departure airport.
 - `v2.2.16`: Fixed compact flight queries such as `AI2817` so the full flight number reaches the schedule provider.
 - `v2.2.13`: Preview/search now exposes Home Assistant-local `*_viewer_local` timestamps for UI rendering while preserving existing airport-local `*_local` fields for flight matching and status logic.
 - `v2.1.9`: Stability pass for flicker: tightened meaningful-change gating to ignore volatile timestamp/progress fields and added write-gating for selected/binary/select/helper sensors so no-op refresh cycles stop publishing redundant state updates.

@@ -194,6 +194,8 @@ class AeroDataBoxStatusProvider:
         dep_filter: str | None,
         arr_filter: str | None,
         requested_dep_utc: datetime | None,
+        *,
+        require_airport_match: bool = False,
     ) -> dict[str, Any] | None:
         def iata(m: dict[str, Any], key: str) -> str:
             obj = ((m.get(key) or {}).get("airport") or {})
@@ -206,7 +208,7 @@ class AeroDataBoxStatusProvider:
             if (not dep_filter or iata(it, "departure") == dep_filter)
             and (not arr_filter or iata(it, "arrival") == arr_filter)
         ]
-        pool = filtered if filtered else items
+        pool = filtered if filtered or require_airport_match else items
 
         def sort_key(it: dict[str, Any]) -> tuple[int, int, float, str]:
             dep_sched = (((it.get("departure") or {}).get("scheduledTime") or {}).get("utc") or "").strip()
@@ -229,7 +231,9 @@ class AeroDataBoxStatusProvider:
 
         return sorted(pool, key=sort_key)[0] if pool else None
 
-    async def async_get_status(self, flight: dict[str, Any]) -> FlightStatus | None:
+    async def async_get_status(
+        self, flight: dict[str, Any], *, for_schedule: bool = False
+    ) -> FlightStatus | None:
         airline = str(flight.get("airline_code") or "").strip().upper()
         number = str(flight.get("flight_number") or "").strip()
         if not airline or not number:
@@ -247,39 +251,54 @@ class AeroDataBoxStatusProvider:
             return FlightStatus(provider="aerodatabox", state="unknown", details={"provider": "aerodatabox", "error": "auth_error"})
 
         url = f"{base_url}/flights/Number/{self._search_param(airline, number)}/{date_local}"
-        # For flight-number lookups, use departure-local date role.
-        params = {"withLocation": "true", "withAircraftImage": "true", "dateLocalRole": "Departure"}
         session = async_get_clientsession(self.hass)
-        payload, status_code, retry_after, req_err = await self._request_json(
-            session=session,
-            url=url,
-            headers=headers,
-            params=params,
-            log_key=f"{airline}{number} on {date_local}",
-        )
-        if req_err:
-            return FlightStatus(provider="aerodatabox", state="unknown", details={"provider": "aerodatabox", "error": req_err})
-
-        if status_code is None:
-            return FlightStatus(provider="aerodatabox", state="unknown", details={"provider": "aerodatabox", "error": "provider_error"})
-
-        if status_code >= 400:
-            err = "provider_error"
-            if status_code in (401, 403):
-                err = "auth_error"
-            elif status_code == 429:
-                err = "rate_limited"
-            details: dict[str, Any] = {"provider": "aerodatabox", "error": err, "status_code": status_code}
-            if retry_after and retry_after.isdigit():
-                details["retry_after"] = int(retry_after)
-            return FlightStatus(provider="aerodatabox", state="unknown", details=details)
-
-        payload_items = [x for x in payload if isinstance(x, dict)] if isinstance(payload, list) else []
         req_dep_utc = self._requested_dep_utc(flight)
-        best = self._pick_best(payload_items, dep_filter, arr_filter, req_dep_utc) if payload_items else None
+        best = None
+        date_roles = ("Departure", None) if for_schedule else ("Departure",)
+        for date_role in date_roles:
+            params = {"withLocation": "true", "withAircraftImage": "true"}
+            if date_role:
+                params["dateLocalRole"] = date_role
+            payload, status_code, retry_after, req_err = await self._request_json(
+                session=session,
+                url=url,
+                headers=headers,
+                params=params,
+                log_key=f"{airline}{number} on {date_local}",
+            )
+            if req_err:
+                return FlightStatus(provider="aerodatabox", state="unknown", details={"provider": "aerodatabox", "error": req_err})
+
+            if status_code is None:
+                return FlightStatus(provider="aerodatabox", state="unknown", details={"provider": "aerodatabox", "error": "provider_error"})
+
+            if status_code >= 400:
+                err = "provider_error"
+                if status_code in (401, 403):
+                    err = "auth_error"
+                elif status_code == 429:
+                    err = "rate_limited"
+                details: dict[str, Any] = {"provider": "aerodatabox", "error": err, "status_code": status_code}
+                if retry_after and retry_after.isdigit():
+                    details["retry_after"] = int(retry_after)
+                return FlightStatus(provider="aerodatabox", state="unknown", details=details)
+
+            payload_items = [item for item in payload if isinstance(item, dict)] if isinstance(payload, list) else []
+            if for_schedule:
+                # The default role also returns flights that only arrive on
+                # this date. Require a matching departure before using them.
+                candidate_dates = (date_local, None) if date_role else (date_local,)
+                payload_items = [
+                    item for item in payload_items if self._scheduled_departure_date(item) in candidate_dates
+                ]
+            best = self._pick_best(
+                payload_items, dep_filter, arr_filter, req_dep_utc, require_airport_match=for_schedule
+            )
+            if best:
+                break
 
         # Fallback: airport-window lookup for the day to recover cases where number/day lookup misses.
-        if not best and dep_filter:
+        if not for_schedule and not best and dep_filter:
             airport_url = f"{base_url}/flights/airports/iata/{dep_filter}/{date_local}/{date_local}"
             airport_payload, airport_status, _, airport_err = await self._request_json(
                 session=session,
@@ -398,6 +417,20 @@ class AeroDataBoxStatusProvider:
                 pass
         # 1.5s, 3.0s with 0-0.4s jitter.
         return (1.5 * (2**attempt)) + random.uniform(0.0, 0.4)
+
+    @classmethod
+    def _scheduled_departure_date(cls, item: dict[str, Any]) -> str | None:
+        departure = item.get("departure") or {}
+        scheduled = departure.get("scheduledTime")
+        return cls._date_yyyy_mm_dd(
+            {
+                "dep": {
+                    "scheduled_local": cls._get_local(scheduled),
+                    "scheduled": cls._get_utc(scheduled),
+                    "airport": {"tz": (departure.get("airport") or {}).get("timeZone")},
+                }
+            }
+        )
 
     async def _request_json(
         self,

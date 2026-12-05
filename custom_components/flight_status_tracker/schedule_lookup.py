@@ -125,6 +125,12 @@ def _normalize_flight_times(flight: dict[str, Any]) -> dict[str, Any]:
 def _departure_local_date(flight: dict[str, Any]) -> str | None:
     """Return departure local date (YYYY-MM-DD) if derivable."""
     dep = flight.get("dep") or {}
+    scheduled_local = dep.get("scheduled_local")
+    if isinstance(scheduled_local, str):
+        try:
+            return datetime.fromisoformat(scheduled_local.replace("Z", "+00:00")).date().isoformat()
+        except ValueError:
+            pass
     dep_air = dep.get("airport") or {}
     dep_sched = dep.get("scheduled")
     if not isinstance(dep_sched, str) or not dep_sched:
@@ -217,10 +223,13 @@ async def lookup_schedule(
                     {
                         "airline_code": airline_code,
                         "flight_number": flight_number,
-                        "dep": {"scheduled_local": f"{date_str}T00:00:00"},
-                        "dep_airport": dep_airport,
-                        "arr_airport": arr_airport,
-                    }
+                        "dep": {
+                            "scheduled_local": f"{date_str}T00:00:00",
+                            "airport": {"iata": dep_airport},
+                        },
+                        "arr": {"airport": {"iata": arr_airport}},
+                    },
+                    for_schedule=True,
                 )
                 details = st.details if st else None
             except Exception as e:
@@ -254,6 +263,7 @@ async def lookup_schedule(
                             "tz_short": None,
                         },
                         "scheduled": details.get("dep_scheduled"),
+                        "scheduled_local": details.get("dep_scheduled_local"),
                         "estimated": details.get("dep_estimated"),
                         "actual": details.get("dep_actual"),
                         "terminal": details.get("terminal_dep"),
