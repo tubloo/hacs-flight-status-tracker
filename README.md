@@ -70,10 +70,11 @@ For a detailed walkthrough and troubleshooting, see `docs/guide.md`.
 
 ## Configuration Notes
 
-- **Schedule provider** is used for preview/add (must return scheduled times).
+- **Schedule provider** is used for preview/add to resolve airport and timing details.
 - Schedule lookup is **strict**: only the selected schedule provider is used (no cross-provider fallback).
 - Service calls using `query` accept spaced or compact flight numbers, such as `AI 2817` or `AI2817`.
 - **Status provider** is used for live status updates.
+- AeroDataBox previews can use a predicted or revised departure when the provider omits the scheduled time. The estimate stays separate, and a later AeroDataBox status refresh can fill the missing schedule on the saved flight.
 - Provider timestamps are normalized to UTC internally.
 - Preview payloads expose both airport-local (`*_local`) and Home Assistant-local (`*_viewer_local`) timestamps for UI rendering.
 - **Position provider** is optional and is disabled by default.
@@ -158,6 +159,7 @@ If a card is not listed in HACS, add its GitHub repo under **HACS > Frontend > C
   
 ## Upgrade Notes
 
+- `v2.2.18`: Allow AeroDataBox flight previews with a matching estimated departure when the schedule is missing. A later AeroDataBox refresh fills in a newly available schedule on the same saved flight.
 - `v2.2.17`: AeroDataBox preview retries a missed flight-number lookup with the provider's default date search and matches the selected local departure date and, when supplied, departure airport.
 - `v2.2.16`: Fixed compact flight queries such as `AI2817` so the full flight number reaches the schedule provider.
 - `v2.2.13`: Preview/search now exposes Home Assistant-local `*_viewer_local` timestamps for UI rendering while preserving existing airport-local `*_local` fields for flight matching and status logic.

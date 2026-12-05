@@ -71,19 +71,18 @@ class ManualItineraryProvider:
         for raw in flights:
             dep_sched_val = _get_nested(raw, "dep", "scheduled")
             arr_sched_val = _get_nested(raw, "arr", "scheduled")
+            dep_est = _get_nested(raw, "dep", "estimated") or raw.get("dep_estimated")
+            dep_act = _get_nested(raw, "dep", "actual") or raw.get("dep_actual")
 
             dep_sched_dt = _parse_dt(dep_sched_val)
             arr_sched_dt = _parse_dt(arr_sched_val)
 
             dep_sched_iso = _as_utc_iso(dep_sched_dt)
-            if not dep_sched_iso:
+            dep_anchor = dep_sched_dt or _parse_dt(dep_est) or _parse_dt(dep_act)
+            if dep_anchor is None:
                 continue
-
-            dep_sched_utc = dt_util.parse_datetime(dep_sched_iso)
-            if not dep_sched_utc:
-                continue
-
-            if dep_sched_utc < start_utc or dep_sched_utc > end_utc:
+            dep_anchor_utc = dt_util.as_utc(dep_anchor)
+            if not start_utc <= dep_anchor_utc <= end_utc:
                 continue
 
             dep_iata = _get_nested(raw, "dep", "airport", "iata")
@@ -106,8 +105,6 @@ class ManualItineraryProvider:
             arr_terminal = _get_nested(raw, "arr", "terminal") or raw.get("terminal_arr")
             arr_gate = _get_nested(raw, "arr", "gate") or raw.get("gate_arr")
 
-            dep_est = _get_nested(raw, "dep", "estimated") or raw.get("dep_estimated")
-            dep_act = _get_nested(raw, "dep", "actual") or raw.get("dep_actual")
             arr_est = _get_nested(raw, "arr", "estimated") or raw.get("arr_estimated")
             arr_act = _get_nested(raw, "arr", "actual") or raw.get("arr_actual")
 

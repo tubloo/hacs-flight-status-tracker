@@ -55,6 +55,9 @@ Diagnostics cards should treat provider usage as single-provider-focused:
 - Read travel activity totals from the flight-count and distance sensors rather than deriving them from active flights
 
 ## When Cards Update Is Mandatory
+
+The Add Flight and Flight List cards must label the displayed departure source accurately. A flight can have an estimated departure with no scheduled time until a refresh supplies it.
+
 Update cards repo when integration changes any of the following:
 - Entity IDs used by cards.
 - Required service/button behavior.

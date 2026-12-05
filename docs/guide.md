@@ -62,7 +62,7 @@ Use `docs/lovelace/*.yaml` in this repo as reference templates.
 
 The integration separates providers by responsibility:
 
-- Schedule provider: used for preview/add to resolve airports and scheduled times.
+- Schedule provider: used for preview/add to resolve airports and timing details.
 - Schedule provider is strict: preview/add only queries the provider you selected.
 - Status provider: used for ongoing updates (status/times/optional gates/terminals).
 - Position provider: optional; used for live position. Disabled by default.
@@ -82,9 +82,10 @@ These are configured in the integration Options UI (Settings > Devices & Service
 
 ### Providers
 
-- Schedule provider: used for preview/add to find airports + scheduled times.
+- Schedule provider: used for preview/add to find airports and timing details.
   - There is no schedule `auto` mode. You must select one schedule provider.
   - Preview/add uses only the selected provider (no cross-provider fallback).
+  - If AeroDataBox omits the scheduled departure, preview can use a predicted or revised departure. A later AeroDataBox status refresh can fill in the missing schedule on the same flight.
   - Preview payloads expose both airport-local (`dep/arr.*_local`) and Home Assistant-local (`dep/arr.*_viewer_local`) timestamps.
 - Status provider: used for ongoing status updates.
 - Position provider: optional; adds live position when supported.

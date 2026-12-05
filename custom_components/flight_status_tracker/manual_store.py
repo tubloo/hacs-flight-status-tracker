@@ -209,6 +209,7 @@ async def async_add_manual_flight(
     arr_airport_tz: str | None = None,
     arr_airport_lat: Any = None,
     arr_airport_lon: Any = None,
+    record_details: dict[str, Any] | None = None,
 ) -> str:
     flights = await async_list_manual_flights(hass)
 
@@ -268,6 +269,7 @@ async def async_add_manual_flight(
         },
         "travellers": _normalize_travellers(travellers),
         "notes": notes,
+        **(record_details or {}),
     }
 
     if existing_idx is None:
@@ -301,6 +303,22 @@ async def async_add_manual_flight_record(hass: HomeAssistant, flight: dict[str, 
     dep_air = (flight.get("dep") or {}).get("airport") or {}
     arr_air = (flight.get("arr") or {}).get("airport") or {}
 
+    # Persist the original time fields in the initial write. The best
+    # available timestamps above anchor validation and identity only.
+    record_details = {
+        key: flight[key]
+        for key in (
+            "status_state", "status", "status_updated_at",
+            "delay_status", "delay_status_key", "delay_minutes",
+            "duration_minutes", "duration_scheduled_minutes",
+            "duration_estimated_minutes", "duration_actual_minutes",
+        )
+        if key in flight
+    }
+    for side in ("dep", "arr"):
+        if isinstance(flight.get(side), dict):
+            record_details[side] = dict(flight[side])
+
     flight_key = await async_add_manual_flight(
         hass,
         airline_code=airline_code,
@@ -325,38 +343,8 @@ async def async_add_manual_flight_record(hass: HomeAssistant, flight: dict[str, 
         arr_airport_tz=arr_air.get("tz"),
         arr_airport_lat=arr_air.get("lat"),
         arr_airport_lon=arr_air.get("lon"),
+        record_details=record_details,
     )
-
-    # Persist rich preview/status fields so the just-added flight renders with
-    # latest known details without waiting for the next provider refresh cycle.
-    flights = await async_list_manual_flights(hass)
-    for idx, rec in enumerate(flights):
-        if rec.get("flight_key") != flight_key:
-            continue
-        enriched = dict(rec)
-        for key in (
-            "status_state",
-            "status",
-            "status_updated_at",
-            "delay_status",
-            "delay_status_key",
-            "delay_minutes",
-            "duration_minutes",
-            "duration_scheduled_minutes",
-            "duration_estimated_minutes",
-            "duration_actual_minutes",
-            "aircraft_image_url",
-            "aircraft_type",
-        ):
-            if key in flight:
-                enriched[key] = flight.get(key)
-        if isinstance(flight.get("dep"), dict):
-            enriched["dep"] = dict(flight.get("dep") or {})
-        if isinstance(flight.get("arr"), dict):
-            enriched["arr"] = dict(flight.get("arr") or {})
-        flights[idx] = enriched
-        break
-    await async_save_manual_flights(hass, flights)
 
     status = flight.get("status")
     if isinstance(status, dict) and status:

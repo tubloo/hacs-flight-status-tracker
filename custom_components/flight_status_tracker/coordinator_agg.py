@@ -94,7 +94,11 @@ def merge_segments(segments: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if (cur_state in ("", "unknown")) and seg.get("status_state"):
             cur["status_state"] = seg.get("status_state")
 
-    # sort by departure scheduled time (string ISO sorts ok if all have offsets; safer parse elsewhere)
+    # Keep estimate-only departures in the same chronological order.
+    def departure_time(seg: dict[str, Any]) -> str:
+        dep = seg.get("dep") or {}
+        return _iso(dep.get("scheduled") or dep.get("estimated") or dep.get("actual")) or ""
+
     out = list(merged.values())
-    out.sort(key=lambda x: (x.get("dep", {}).get("scheduled") or ""))
+    out.sort(key=departure_time)
     return out

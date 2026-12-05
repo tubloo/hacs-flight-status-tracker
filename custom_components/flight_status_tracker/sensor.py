@@ -342,8 +342,10 @@ def _build_ui_block(flight: dict[str, Any], now_utc, options: dict[str, Any]) ->
     arr_label_raw = arr_air.get("city") or arr_air.get("name") or (arr_air.get("iata") or "—").upper()
     dep_label = str(dep_label_raw).title()
     arr_label = str(arr_label_raw).title()
-    dep_date = dep_sched_dt.strftime("%d %b (%a)") if dep_sched_dt else "—"
-    arr_date = arr_sched_dt.strftime("%d %b (%a)") if arr_sched_dt else "—"
+    dep_date_dt = dep_sched_dt or dep_est_dt or dep_act_dt
+    arr_date_dt = arr_sched_dt or arr_est_dt or arr_act_dt
+    dep_date = dep_date_dt.strftime("%d %b (%a)") if dep_date_dt else "—"
+    arr_date = arr_date_dt.strftime("%d %b (%a)") if arr_date_dt else "—"
 
     dep_viewer = None
     arr_viewer = None

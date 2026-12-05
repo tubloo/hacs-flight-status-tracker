@@ -186,6 +186,8 @@ def _preview_error_message(error_code: str | None, provider_label: str, hint: st
         return "Select a date for the flight."
     if code == "no_match":
         return "No matching flight was found for that date."
+    if code == "missing_departure_time":
+        return f"{provider_label} found a flight, but did not supply a usable departure time."
     if code == "no_provider":
         return f"{provider_label} is unavailable right now. ({code})"
     if code == "provider_error":

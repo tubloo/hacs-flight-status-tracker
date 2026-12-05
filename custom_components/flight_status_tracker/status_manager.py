@@ -152,6 +152,38 @@ def _status_date_mismatch(flight: dict[str, Any], status: dict[str, Any]) -> boo
     return flight_date != status_date
 
 
+def _backfill_scheduled_times(flight: dict[str, Any], status: dict[str, Any]) -> None:
+    """Fill missing schedules only from an AeroDataBox match for the same leg."""
+    if (flight.get("source") or "manual") != "manual" or status.get("provider") != "aerodatabox":
+        return
+    dep = flight.get("dep") or {}
+    arr = flight.get("arr") or {}
+    if dep.get("scheduled") and arr.get("scheduled"):
+        return
+    dep_air = dep.get("airport") or {}
+    arr_air = arr.get("airport") or {}
+    if not dep_air.get("iata") or not arr_air.get("iata"):
+        return
+    if (dep_air["iata"], arr_air["iata"]) != (status.get("dep_iata"), status.get("arr_iata")):
+        return
+    tzname = status.get("dep_tz") or dep_air.get("tz")
+    saved_time = (
+        dep.get("scheduled_local") or dep.get("scheduled") or dep.get("estimated_local") or dep.get("estimated")
+    )
+    reported_time = (
+        status.get("dep_scheduled_local") or status.get("dep_scheduled") or status.get("dep_estimated")
+    )
+    saved_date = _date_in_tz(saved_time, tzname)
+    if not saved_date or saved_date != _date_in_tz(reported_time, tzname):
+        return
+    for side, movement in (("dep", dep), ("arr", arr)):
+        if movement.get("scheduled"):
+            continue
+        scheduled = _parse_dt(status.get(f"{side}_scheduled") or status.get(f"{side}_scheduled_local"))
+        if scheduled and scheduled.tzinfo:
+            movement["scheduled"] = dt_util.as_utc(scheduled).isoformat()
+
+
 def _best_time(flight: dict[str, Any], side: str, keys: list[str]) -> datetime | None:
     block = flight.get(side) or {}
     for k in keys:
@@ -601,6 +633,7 @@ async def async_update_statuses(
             else:
                 f["status"] = status
                 f["status_updated_at"] = fetched_at_iso
+                _backfill_scheduled_times(f, status)
                 apply_status(f, status)
                 _coerce_state_by_time(f, flight_now)
                 _apply_assumed_arrival(f, flight_now)

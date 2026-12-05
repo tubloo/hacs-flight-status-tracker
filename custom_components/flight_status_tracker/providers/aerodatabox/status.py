@@ -147,11 +147,14 @@ class AeroDataBoxStatusProvider:
     @classmethod
     def _date_yyyy_mm_dd(cls, flight: dict[str, Any]) -> str | None:
         dep = flight.get("dep") or {}
+        sched = dep.get("scheduled")
         local = dep.get("scheduled_local")
+        if not (local or sched):
+            local = dep.get("estimated_local")
+            sched = dep.get("estimated")
         if isinstance(local, str) and len(local) >= 10:
             return local[:10]
 
-        sched = dep.get("scheduled")
         dt = cls._parse_iso(sched if isinstance(sched, str) else None)
         if dt is None:
             return None
@@ -254,6 +257,7 @@ class AeroDataBoxStatusProvider:
         session = async_get_clientsession(self.hass)
         req_dep_utc = self._requested_dep_utc(flight)
         best = None
+        missing_departure_time = False
         date_roles = ("Departure", None) if for_schedule else ("Departure",)
         for date_role in date_roles:
             params = {"withLocation": "true", "withAircraftImage": "true"}
@@ -287,9 +291,14 @@ class AeroDataBoxStatusProvider:
             if for_schedule:
                 # The default role also returns flights that only arrive on
                 # this date. Require a matching departure before using them.
-                candidate_dates = (date_local, None) if date_role else (date_local,)
+                dated = [(item, self._departure_date(item)) for item in payload_items]
+                if not missing_departure_time:
+                    missing_departure_time = self._pick_best(
+                        [item for item, day in dated if day is None],
+                        dep_filter, arr_filter, req_dep_utc, require_airport_match=True,
+                    ) is not None
                 payload_items = [
-                    item for item in payload_items if self._scheduled_departure_date(item) in candidate_dates
+                    item for item, day in dated if day == date_local
                 ]
             best = self._pick_best(
                 payload_items, dep_filter, arr_filter, req_dep_utc, require_airport_match=for_schedule
@@ -326,6 +335,11 @@ class AeroDataBoxStatusProvider:
                     best = self._pick_best(matches, dep_filter, arr_filter, req_dep_utc)
 
         if not best:
+            if missing_departure_time:
+                return FlightStatus(
+                    provider="aerodatabox", state="unknown",
+                    details={"provider": "aerodatabox", "error": "missing_departure_time"},
+                )
             return None
 
         dep = best.get("departure") or {}
@@ -366,7 +380,10 @@ class AeroDataBoxStatusProvider:
             "dep_scheduled_local": self._get_local(dep.get("scheduledTime")),
             # AeroDataBox-only preference: predicted time is the best live estimate;
             # fall back to revised time if predicted is unavailable.
-            "dep_estimated": self._get_utc(dep.get("predictedTime")) or self._get_utc(dep.get("revisedTime")),
+            "dep_estimated": (
+                self._get_utc(dep.get("predictedTime")) or self._get_local(dep.get("predictedTime"))
+                or self._get_utc(dep.get("revisedTime")) or self._get_local(dep.get("revisedTime"))
+            ),
             "dep_actual": self._get_utc(dep.get("runwayTime")),
             "arr_scheduled": self._get_utc(arr.get("scheduledTime")),
             "arr_scheduled_local": self._get_local(arr.get("scheduledTime")),
@@ -419,18 +436,26 @@ class AeroDataBoxStatusProvider:
         return (1.5 * (2**attempt)) + random.uniform(0.0, 0.4)
 
     @classmethod
-    def _scheduled_departure_date(cls, item: dict[str, Any]) -> str | None:
+    def _departure_date(cls, item: dict[str, Any]) -> str | None:
         departure = item.get("departure") or {}
-        scheduled = departure.get("scheduledTime")
-        return cls._date_yyyy_mm_dd(
-            {
+        tzname = (departure.get("airport") or {}).get("timeZone")
+        for field in ("scheduledTime", "predictedTime", "revisedTime"):
+            movement_time = departure.get(field)
+            local = cls._get_local(movement_time)
+            local = local if cls._parse_iso(local) is not None else None
+            utc = cls._get_utc(movement_time)
+            if not local and not (utc and (field == "scheduledTime" or tzname)):
+                continue
+            day = cls._date_yyyy_mm_dd({
                 "dep": {
-                    "scheduled_local": cls._get_local(scheduled),
-                    "scheduled": cls._get_utc(scheduled),
-                    "airport": {"tz": (departure.get("airport") or {}).get("timeZone")},
+                    "scheduled_local": local,
+                    "scheduled": utc,
+                    "airport": {"tz": tzname},
                 }
-            }
-        )
+            })
+            if day:
+                return day
+        return None
 
     async def _request_json(
         self,

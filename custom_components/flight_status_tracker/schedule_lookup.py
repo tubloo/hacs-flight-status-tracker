@@ -293,6 +293,8 @@ async def lookup_schedule(
                 set_block(hass, "aerodatabox", block_for, reason)
             if isinstance(details, dict) and details.get("error"):
                 err = details.get("error")
+                if err == "missing_departure_time":
+                    return {"error": err, "provider": "aerodatabox"}
                 if err == "quota_exceeded":
                     return {"error": "provider_error", "hint": "AeroDataBox quota exceeded. Try again later.", "provider": "aerodatabox"}
                 if err == "rate_limited":
