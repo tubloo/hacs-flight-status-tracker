@@ -12,15 +12,18 @@ Preview flow:
 """
 from __future__ import annotations
 
+from asyncio import Lock
 import logging
 from datetime import datetime, timezone
 import re
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 from typing import Any, Callable
 
 import voluptuous as vol
 
 from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.util import dt as dt_util
 from homeassistant.helpers.dispatcher import async_dispatcher_send
@@ -29,11 +32,16 @@ from .const import (
     DOMAIN,
     SERVICE_PREVIEW_FLIGHT,
     SERVICE_CONFIRM_ADD,
+    SERVICE_SELECT_PREVIEW_LEGS,
     SERVICE_CLEAR_PREVIEW,
     SERVICE_ADD_FLIGHT,
     SIGNAL_PREVIEW_UPDATED,
 )
-from .manual_store import async_add_manual_flight_record
+from .manual_store import (
+    async_add_manual_flight_record,
+    async_add_manual_flight_records,
+    validate_manual_flight_window,
+)
 from .schedule_lookup import lookup_schedule, parse_flight_query
 from .directory import airline_logo_url, get_airport, get_airline, normalize_airline_name, upsert_airline_aircraft_image
 from .tz_short import tz_short_name
@@ -214,11 +222,181 @@ async def _try_enrich_preview(
 ) -> tuple[dict[str, Any] | None, str | None, str | None]:
     """Try to enrich preview using schedule lookup providers."""
     result = await lookup_schedule(
-        hass, options, f"{airline} {flight_number}", date_str, dep_airport=dep_airport, arr_airport=arr_airport
+        hass, options, f"{airline} {flight_number}", date_str, dep_airport=dep_airport, arr_airport=arr_airport,
+        include_matches=True,
     )
     if result.get("flight"):
         return result, None, None
     return None, result.get("error") or "no_match_or_no_provider", result.get("hint")
+
+
+async def _prepare_flight_preview(
+    hass: HomeAssistant,
+    options: dict[str, Any],
+    flight: dict[str, Any],
+    inputs: dict[str, Any],
+) -> dict[str, Any]:
+    """Apply the usual preview enrichment to one flight or selectable leg."""
+    airline = inputs["airline"]
+    flight_number = inputs["flight_number"]
+    date_str = inputs["date"]
+    provider_label = _provider_label(options)
+    flight["airline_name"] = normalize_airline_name(flight.get("airline_code"), flight.get("airline_name"))
+    flight["travellers"] = inputs["travellers"]
+    flight["notes"] = inputs["notes"] or None
+    preview = {"flight": flight}
+    # Enrich preview with directory data (airport/airline) before completeness check
+    f = preview.get("flight") or {}
+    dep = (f.get("dep") or {})
+    arr = (f.get("arr") or {})
+    dep_air = (dep.get("airport") or {})
+    arr_air = (arr.get("airport") or {})
+
+    if f.get("airline_code") and (not f.get("airline_name") or not f.get("airline_logo_url") or not f.get("aircraft_image_url")):
+        airline_info = await get_airline(hass, options, f.get("airline_code"))
+        if airline_info:
+            f["airline_name"] = airline_info.get("name") or f.get("airline_name")
+            if not f.get("airline_logo_url"):
+                f["airline_logo_url"] = airline_info.get("logo") or airline_info.get("logo_url") or f.get("airline_logo_url")
+            if not f.get("aircraft_image_url"):
+                f["aircraft_image_url"] = airline_info.get("aircraft_image_url") or f.get("aircraft_image_url")
+
+    # Cache-first enrichment for aircraft image URL:
+    # if preview already has provider image and directory is missing it, persist for future reuse.
+    if f.get("airline_code") and f.get("aircraft_image_url"):
+        await upsert_airline_aircraft_image(
+            hass,
+            f.get("airline_code"),
+            f.get("aircraft_image_url"),
+        )
+
+    if dep_air.get("iata") and (not dep_air.get("name") or not dep_air.get("city") or not dep_air.get("tz")):
+        airport = await get_airport(hass, options, dep_air.get("iata"))
+        if airport:
+            dep_air["name"] = dep_air.get("name") or airport.get("name")
+            dep_air["city"] = dep_air.get("city") or airport.get("city")
+            dep_air["tz"] = dep_air.get("tz") or airport.get("tz")
+    if arr_air.get("iata") and (not arr_air.get("name") or not arr_air.get("city") or not arr_air.get("tz")):
+        airport = await get_airport(hass, options, arr_air.get("iata"))
+        if airport:
+            arr_air["name"] = arr_air.get("name") or airport.get("name")
+            arr_air["city"] = arr_air.get("city") or airport.get("city")
+            arr_air["tz"] = arr_air.get("tz") or airport.get("tz")
+
+    # No static fallback: only use directory providers / cache
+
+    dep_sched = dep.get("scheduled")
+    arr_sched = arr.get("scheduled")
+    if dep_air.get("tz") and not dep_air.get("tz_short"):
+        dep_air["tz_short"] = tz_short_name(dep_air.get("tz"), dep_sched)
+    if arr_air.get("tz") and not arr_air.get("tz_short"):
+        arr_air["tz_short"] = tz_short_name(arr_air.get("tz"), arr_sched)
+
+    dep["airport"] = dep_air
+    arr["airport"] = arr_air
+
+    def _to_local(ts: Any, tzname: str | None) -> str | None:
+        if not ts or not isinstance(ts, str):
+            return None
+        dt = dt_util.parse_datetime(ts)
+        if not dt:
+            return None
+        if tzname:
+            if not dt.tzinfo:
+                # Naive schedule values from providers are usually airport-local.
+                try:
+                    dt = dt.replace(tzinfo=ZoneInfo(tzname))
+                except Exception:
+                    return dt.isoformat()
+            try:
+                return dt.astimezone(ZoneInfo(tzname)).isoformat()
+            except Exception:
+                return dt.isoformat()
+        try:
+            # No airport timezone known yet: keep provider wall-clock value.
+            return dt.isoformat()
+        except Exception:
+            return None
+
+    def _to_viewer_local(ts: Any, tzname: str | None) -> str | None:
+        if not ts or not isinstance(ts, str):
+            return None
+        dt = dt_util.parse_datetime(ts)
+        if not dt:
+            return None
+        if not dt.tzinfo and tzname:
+            try:
+                dt = dt.replace(tzinfo=ZoneInfo(tzname))
+            except Exception:
+                return dt.isoformat()
+        try:
+            return dt_util.as_local(dt).isoformat()
+        except Exception:
+            try:
+                return dt.isoformat()
+            except Exception:
+                return None
+
+    dep["scheduled_local"] = _to_local(dep.get("scheduled"), dep_air.get("tz"))
+    dep["estimated_local"] = _to_local(dep.get("estimated"), dep_air.get("tz"))
+    dep["actual_local"] = _to_local(dep.get("actual"), dep_air.get("tz"))
+    dep["scheduled_viewer_local"] = _to_viewer_local(dep.get("scheduled"), dep_air.get("tz"))
+    dep["estimated_viewer_local"] = _to_viewer_local(dep.get("estimated"), dep_air.get("tz"))
+    dep["actual_viewer_local"] = _to_viewer_local(dep.get("actual"), dep_air.get("tz"))
+    arr["scheduled_local"] = _to_local(arr.get("scheduled"), arr_air.get("tz"))
+    arr["estimated_local"] = _to_local(arr.get("estimated"), arr_air.get("tz"))
+    arr["actual_local"] = _to_local(arr.get("actual"), arr_air.get("tz"))
+    arr["scheduled_viewer_local"] = _to_viewer_local(arr.get("scheduled"), arr_air.get("tz"))
+    arr["estimated_viewer_local"] = _to_viewer_local(arr.get("estimated"), arr_air.get("tz"))
+    arr["actual_viewer_local"] = _to_viewer_local(arr.get("actual"), arr_air.get("tz"))
+    f["dep"] = dep
+    f["arr"] = arr
+
+    # Normalize naive timestamps using airport tz once it is known
+    dep["scheduled"] = _normalize_iso_in_tz(dep.get("scheduled"), dep_air.get("tz"))
+    dep["estimated"] = _normalize_iso_in_tz(dep.get("estimated"), dep_air.get("tz"))
+    dep["actual"] = _normalize_iso_in_tz(dep.get("actual"), dep_air.get("tz"))
+    arr["scheduled"] = _normalize_iso_in_tz(arr.get("scheduled"), arr_air.get("tz"))
+    arr["estimated"] = _normalize_iso_in_tz(arr.get("estimated"), arr_air.get("tz"))
+    arr["actual"] = _normalize_iso_in_tz(arr.get("actual"), arr_air.get("tz"))
+    # If still naive (no tz info), coerce to UTC so UI can render times
+    if isinstance(dep.get("scheduled"), str) and not _has_tz(dep.get("scheduled")):
+        dep["scheduled"] = dep.get("scheduled") + "+00:00"
+    if isinstance(arr.get("scheduled"), str) and not _has_tz(arr.get("scheduled")):
+        arr["scheduled"] = arr.get("scheduled") + "+00:00"
+    f["dep"] = dep
+    f["arr"] = arr
+    preview["flight"] = f
+    # Ensure flight_key is set once dep IATA is known
+    dep_iata = ((f.get("dep") or {}).get("airport") or {}).get("iata")
+    if not f.get("flight_key") or f.get("flight_key") == _build_flight_key(airline, flight_number, None, date_str):
+        f["flight_key"] = _build_flight_key(f.get("airline_code") or airline, f.get("flight_number") or flight_number, dep_iata, date_str)
+        preview["flight"] = f
+
+    ready, error_code, error_message = _preview_complete(preview.get("flight"), provider_label)
+    preview["ready"] = ready
+    preview["error_code"] = None if ready else error_code
+    preview["error"] = None if ready else error_message
+    preview["hint"] = None
+    # Warn (but allow add) if logo is missing
+    if ready:
+        f = preview.get("flight") or {}
+        if not f.get("airline_logo_url"):
+            f["airline_logo_url"] = airline_logo_url(airline)
+        if not f.get("airline_logo_url"):
+            preview["warning"] = "Airline logo not available."
+        # Warn if city is missing but allow add
+        dep_air = ((f.get("dep") or {}).get("airport") or {})
+        arr_air = ((f.get("arr") or {}).get("airport") or {})
+        missing_details = []
+        if dep_air.get("iata") and (not dep_air.get("name") or not dep_air.get("city") or not dep_air.get("tz")):
+            missing_details.append(dep_air.get("iata"))
+        if arr_air.get("iata") and (not arr_air.get("name") or not arr_air.get("city") or not arr_air.get("tz")):
+            missing_details.append(arr_air.get("iata"))
+        if missing_details:
+            msg = "Airport details missing for: " + ", ".join(missing_details)
+            preview["warning"] = (preview.get("warning") + " " if preview.get("warning") else "") + msg
+    return preview
 
 
 async def async_register_preview_services(
@@ -226,6 +404,15 @@ async def async_register_preview_services(
     options_provider: Callable[[], dict[str, Any]],
 ) -> None:
     """Register preview/confirm/clear services."""
+    preview_lock = Lock()
+
+    def _serialized(handler):
+        async def service(call: ServiceCall) -> None:
+            async with preview_lock:
+                await handler(call)
+
+        return service
+
     async def _svc_preview(call: ServiceCall) -> None:
         """Build a preview record from minimal inputs and store it server-side."""
         airline = str(call.data.get("airline", "")).strip().upper()
@@ -333,170 +520,30 @@ async def async_register_preview_services(
         )
 
         if status_raw:
-            if isinstance(status_raw, dict) and isinstance(status_raw.get("flight"), dict):
-                enriched = status_raw.get("flight")
-                enriched["airline_name"] = normalize_airline_name(
-                    enriched.get("airline_code"),
-                    enriched.get("airline_name"),
-                )
-                enriched["travellers"] = travellers
-                enriched["notes"] = notes
-                preview["flight"] = enriched
-            else:
-                preview["flight"] = flight
-            preview["status_raw"] = status_raw
-            # Enrich preview with directory data (airport/airline) before completeness check
-            f = preview.get("flight") or {}
-            dep = (f.get("dep") or {})
-            arr = (f.get("arr") or {})
-            dep_air = (dep.get("airport") or {})
-            arr_air = (arr.get("airport") or {})
-
-            if f.get("airline_code") and (not f.get("airline_name") or not f.get("airline_logo_url") or not f.get("aircraft_image_url")):
-                airline_info = await get_airline(hass, options, f.get("airline_code"))
-                if airline_info:
-                    f["airline_name"] = airline_info.get("name") or f.get("airline_name")
-                    if not f.get("airline_logo_url"):
-                        f["airline_logo_url"] = airline_info.get("logo") or airline_info.get("logo_url") or f.get("airline_logo_url")
-                    if not f.get("aircraft_image_url"):
-                        f["aircraft_image_url"] = airline_info.get("aircraft_image_url") or f.get("aircraft_image_url")
-
-            # Cache-first enrichment for aircraft image URL:
-            # if preview already has provider image and directory is missing it, persist for future reuse.
-            if f.get("airline_code") and f.get("aircraft_image_url"):
-                await upsert_airline_aircraft_image(
-                    hass,
-                    f.get("airline_code"),
-                    f.get("aircraft_image_url"),
-                )
-
-            if dep_air.get("iata") and (not dep_air.get("name") or not dep_air.get("city") or not dep_air.get("tz")):
-                airport = await get_airport(hass, options, dep_air.get("iata"))
-                if airport:
-                    dep_air["name"] = dep_air.get("name") or airport.get("name")
-                    dep_air["city"] = dep_air.get("city") or airport.get("city")
-                    dep_air["tz"] = dep_air.get("tz") or airport.get("tz")
-            if arr_air.get("iata") and (not arr_air.get("name") or not arr_air.get("city") or not arr_air.get("tz")):
-                airport = await get_airport(hass, options, arr_air.get("iata"))
-                if airport:
-                    arr_air["name"] = arr_air.get("name") or airport.get("name")
-                    arr_air["city"] = arr_air.get("city") or airport.get("city")
-                    arr_air["tz"] = arr_air.get("tz") or airport.get("tz")
-
-            # No static fallback: only use directory providers / cache
-
-            dep_sched = dep.get("scheduled")
-            arr_sched = arr.get("scheduled")
-            if dep_air.get("tz") and not dep_air.get("tz_short"):
-                dep_air["tz_short"] = tz_short_name(dep_air.get("tz"), dep_sched)
-            if arr_air.get("tz") and not arr_air.get("tz_short"):
-                arr_air["tz_short"] = tz_short_name(arr_air.get("tz"), arr_sched)
-
-            dep["airport"] = dep_air
-            arr["airport"] = arr_air
-
-            def _to_local(ts: Any, tzname: str | None) -> str | None:
-                if not ts or not isinstance(ts, str):
-                    return None
-                dt = dt_util.parse_datetime(ts)
-                if not dt:
-                    return None
-                if tzname:
-                    if not dt.tzinfo:
-                        # Naive schedule values from providers are usually airport-local.
+            matches = status_raw.get("matches") or []
+            if len(matches) > 1:
+                preview["preview_id"] = uuid4().hex
+                preview["legs"] = []
+                preview["selected_leg_ids"] = []
+                for index, match in enumerate(matches):
+                    leg = await _prepare_flight_preview(hass, options, match, preview["input"])
+                    if leg["ready"]:
                         try:
-                            dt = dt.replace(tzinfo=ZoneInfo(tzname))
-                        except Exception:
-                            return dt.isoformat()
-                    try:
-                        return dt.astimezone(ZoneInfo(tzname)).isoformat()
-                    except Exception:
-                        return dt.isoformat()
-                try:
-                    # No airport timezone known yet: keep provider wall-clock value.
-                    return dt.isoformat()
-                except Exception:
-                    return None
-
-            def _to_viewer_local(ts: Any, tzname: str | None) -> str | None:
-                if not ts or not isinstance(ts, str):
-                    return None
-                dt = dt_util.parse_datetime(ts)
-                if not dt:
-                    return None
-                if not dt.tzinfo and tzname:
-                    try:
-                        dt = dt.replace(tzinfo=ZoneInfo(tzname))
-                    except Exception:
-                        return dt.isoformat()
-                try:
-                    return dt_util.as_local(dt).isoformat()
-                except Exception:
-                    try:
-                        return dt.isoformat()
-                    except Exception:
-                        return None
-
-            dep["scheduled_local"] = _to_local(dep.get("scheduled"), dep_air.get("tz"))
-            dep["estimated_local"] = _to_local(dep.get("estimated"), dep_air.get("tz"))
-            dep["actual_local"] = _to_local(dep.get("actual"), dep_air.get("tz"))
-            dep["scheduled_viewer_local"] = _to_viewer_local(dep.get("scheduled"), dep_air.get("tz"))
-            dep["estimated_viewer_local"] = _to_viewer_local(dep.get("estimated"), dep_air.get("tz"))
-            dep["actual_viewer_local"] = _to_viewer_local(dep.get("actual"), dep_air.get("tz"))
-            arr["scheduled_local"] = _to_local(arr.get("scheduled"), arr_air.get("tz"))
-            arr["estimated_local"] = _to_local(arr.get("estimated"), arr_air.get("tz"))
-            arr["actual_local"] = _to_local(arr.get("actual"), arr_air.get("tz"))
-            arr["scheduled_viewer_local"] = _to_viewer_local(arr.get("scheduled"), arr_air.get("tz"))
-            arr["estimated_viewer_local"] = _to_viewer_local(arr.get("estimated"), arr_air.get("tz"))
-            arr["actual_viewer_local"] = _to_viewer_local(arr.get("actual"), arr_air.get("tz"))
-            f["dep"] = dep
-            f["arr"] = arr
-
-            # Normalize naive timestamps using airport tz once it is known
-            dep["scheduled"] = _normalize_iso_in_tz(dep.get("scheduled"), dep_air.get("tz"))
-            dep["estimated"] = _normalize_iso_in_tz(dep.get("estimated"), dep_air.get("tz"))
-            dep["actual"] = _normalize_iso_in_tz(dep.get("actual"), dep_air.get("tz"))
-            arr["scheduled"] = _normalize_iso_in_tz(arr.get("scheduled"), arr_air.get("tz"))
-            arr["estimated"] = _normalize_iso_in_tz(arr.get("estimated"), arr_air.get("tz"))
-            arr["actual"] = _normalize_iso_in_tz(arr.get("actual"), arr_air.get("tz"))
-            # If still naive (no tz info), coerce to UTC so UI can render times
-            if isinstance(dep.get("scheduled"), str) and not _has_tz(dep.get("scheduled")):
-                dep["scheduled"] = dep.get("scheduled") + "+00:00"
-            if isinstance(arr.get("scheduled"), str) and not _has_tz(arr.get("scheduled")):
-                arr["scheduled"] = arr.get("scheduled") + "+00:00"
-            f["dep"] = dep
-            f["arr"] = arr
-            preview["flight"] = f
-            # Ensure flight_key is set once dep IATA is known
-            dep_iata = ((f.get("dep") or {}).get("airport") or {}).get("iata")
-            if not f.get("flight_key") or f.get("flight_key") == _build_flight_key(airline, flight_number, None, date_str):
-                f["flight_key"] = _build_flight_key(f.get("airline_code") or airline, f.get("flight_number") or flight_number, dep_iata, date_str)
-                preview["flight"] = f
-
-            # If provider returned multiple matches, require user disambiguation
-            ready, error_code, error_message = _preview_complete(preview.get("flight"), provider_label)
-            preview["ready"] = ready
-            preview["error_code"] = None if ready else error_code
-            preview["error"] = None if ready else error_message
-            preview["hint"] = None
-            # Warn (but allow add) if logo is missing
-            if ready:
-                f = preview.get("flight") or {}
-                if not f.get("airline_logo_url"):
-                    f["airline_logo_url"] = airline_logo_url(airline)
-                if not f.get("airline_logo_url"):
-                    preview["warning"] = "Airline logo not available."
-                # Warn if city is missing but allow add
-                dep_air = ((f.get("dep") or {}).get("airport") or {})
-                arr_air = ((f.get("arr") or {}).get("airport") or {})
-                missing_details = []
-                if dep_air.get("iata") and (not dep_air.get("name") or not dep_air.get("city") or not dep_air.get("tz")):
-                    missing_details.append(dep_air.get("iata"))
-                if arr_air.get("iata") and (not arr_air.get("name") or not arr_air.get("city") or not arr_air.get("tz")):
-                    missing_details.append(arr_air.get("iata"))
-                if missing_details:
-                    msg = "Airport details missing for: " + ", ".join(missing_details)
-                    preview["warning"] = (preview.get("warning") + " " if preview.get("warning") else "") + msg
+                            validate_manual_flight_window(hass, leg["flight"])
+                        except ValueError as err:
+                            leg.update(ready=False, error=str(err))
+                    preview["legs"].append({"id": str(index), **leg})
+                preview["legs"].sort(
+                    key=lambda leg: leg["flight"]["dep"].get("scheduled")
+                    or leg["flight"]["dep"].get("estimated")
+                    or leg["flight"]["dep"].get("actual")
+                    or "",
+                )
+            else:
+                preview.update(await _prepare_flight_preview(
+                    hass, options, status_raw["flight"], preview["input"]
+                ))
+                preview["status_raw"] = status_raw
         else:
             preview["flight"] = flight
             preview["ready"] = False
@@ -507,12 +554,49 @@ async def async_register_preview_services(
         await async_set_preview(hass, preview)
         async_dispatcher_send(hass, SIGNAL_PREVIEW_UPDATED)
 
+    async def _svc_select_legs(call: ServiceCall) -> None:
+        preview = await async_get_preview(hass)
+        if not preview or preview.get("preview_id") != call.data["preview_id"]:
+            raise HomeAssistantError("These flight search results have changed. Search again.")
+        legs = {leg["id"]: leg for leg in preview.get("legs", [])}
+        selected = list(dict.fromkeys(call.data["leg_ids"]))
+        if any(leg_id not in legs or not legs[leg_id]["ready"] for leg_id in selected):
+            raise HomeAssistantError("Select only legs that are ready to add.")
+        single = legs[selected[0]] if len(selected) == 1 else {}
+        preview = {
+            **preview,
+            "selected_leg_ids": selected,
+            "ready": bool(selected),
+            "error": None,
+            "error_code": None,
+            "flight": single.get("flight"),
+            "warning": single.get("warning"),
+        }
+        await async_set_preview(hass, preview)
+        async_dispatcher_send(hass, SIGNAL_PREVIEW_UPDATED)
+
     async def _svc_confirm(call: ServiceCall) -> None:
         """Persist the current preview as a manual flight."""
         preview = await async_get_preview(hass)
         if not (preview or {}).get("ready"):
             return
-        f = (preview or {}).get("flight")
+        if preview.get("legs"):
+            selected = set(preview.get("selected_leg_ids") or ())
+            flights = [
+                leg["flight"] for leg in preview["legs"] if leg["id"] in selected and leg["ready"]
+            ]
+            if not selected or len(flights) != len(selected):
+                return
+            try:
+                await async_add_manual_flight_records(hass, flights)
+            except Exception as err:
+                _LOGGER.exception("Confirm add for selected legs failed")
+                await _set_preview_error(hass, preview, str(err))
+                return
+            await async_set_preview(hass, None)
+            async_dispatcher_send(hass, SIGNAL_PREVIEW_UPDATED)
+            return
+        f = preview.get("flight")
         if not isinstance(f, dict):
             if isinstance(preview, dict):
                 await _set_preview_error(hass, preview, "Preview data is invalid. Clear and retry.", error_code="invalid_preview")
@@ -582,13 +666,17 @@ async def async_register_preview_services(
             f"Add flight failed: {hint or 'No matching flight found or provider error.'}",
         )
 
-    for service in (SERVICE_PREVIEW_FLIGHT, SERVICE_CONFIRM_ADD, SERVICE_CLEAR_PREVIEW, SERVICE_ADD_FLIGHT):
+    for service in (SERVICE_PREVIEW_FLIGHT, SERVICE_SELECT_PREVIEW_LEGS, SERVICE_CONFIRM_ADD, SERVICE_CLEAR_PREVIEW, SERVICE_ADD_FLIGHT):
         if hass.services.has_service(DOMAIN, service):
             hass.services.async_remove(DOMAIN, service)
 
-    hass.services.async_register(DOMAIN, SERVICE_PREVIEW_FLIGHT, _svc_preview, schema=SERVICE_SCHEMA_PREVIEW)
-    hass.services.async_register(DOMAIN, SERVICE_CONFIRM_ADD, _svc_confirm)
-    hass.services.async_register(DOMAIN, SERVICE_CLEAR_PREVIEW, _svc_clear)
+    hass.services.async_register(DOMAIN, SERVICE_PREVIEW_FLIGHT, _serialized(_svc_preview), schema=SERVICE_SCHEMA_PREVIEW)
+    hass.services.async_register(
+        DOMAIN, SERVICE_SELECT_PREVIEW_LEGS, _serialized(_svc_select_legs),
+        schema=vol.Schema({vol.Required("preview_id"): cv.string, vol.Required("leg_ids"): [cv.string]}),
+    )
+    hass.services.async_register(DOMAIN, SERVICE_CONFIRM_ADD, _serialized(_svc_confirm))
+    hass.services.async_register(DOMAIN, SERVICE_CLEAR_PREVIEW, _serialized(_svc_clear))
     hass.services.async_register(DOMAIN, SERVICE_ADD_FLIGHT, _svc_add_flight, schema=SERVICE_SCHEMA_PREVIEW)
 
     _LOGGER.info(

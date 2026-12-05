@@ -66,8 +66,21 @@ add_flight:
 
 confirm_add:
   name: Confirm add
-  description: Add the currently previewed flight to manual flights.
+  description: Add the currently previewed flight or the selected legs to manual flights.
   fields: {}
+
+select_preview_legs:
+  name: Select preview legs
+  description: Select one or more legs from the current flight search without a new lookup.
+  fields:
+    preview_id:
+      required: true
+      selector:
+        text:
+    leg_ids:
+      required: true
+      selector:
+        object:
 
 clear_preview:
   name: Clear preview

@@ -21,6 +21,7 @@ Cards should default to these integration entities/actions (while allowing overr
 - `button.flight_status_tracker_preview_from_inputs`
 - `button.flight_status_tracker_confirm_add_preview`
 - `button.flight_status_tracker_clear_preview`
+- For multi-leg results, `preview.legs` lists each leg with an `id`, a canonical `flight`, and its `ready` and `error` fields. The card sends `preview_id` and `leg_ids` to `flight_status_tracker.select_preview_legs`. The current `preview.selected_leg_ids` controls what the standard Add Flight button saves.
 
 ### Remove Flight
 - `select.flight_status_tracker_remove_flight`

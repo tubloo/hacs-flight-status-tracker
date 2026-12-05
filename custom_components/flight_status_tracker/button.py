@@ -13,7 +13,7 @@ from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN, EVENT_UPDATED, SIGNAL_PREVIEW_UPDATED
 from .const import SERVICE_CLEAR_MANUAL_FLIGHTS, SERVICE_REMOVE_MANUAL_FLIGHT
-from .const import SERVICE_CLEAR_PREVIEW, SERVICE_PREVIEW_FLIGHT, SERVICE_REFRESH_NOW, SERVICE_PRUNE_LANDED
+from .const import SERVICE_CLEAR_PREVIEW, SERVICE_CONFIRM_ADD, SERVICE_PREVIEW_FLIGHT, SERVICE_REFRESH_NOW, SERVICE_PRUNE_LANDED
 from .preview_store import async_get_preview, async_set_preview
 from .manual_store import async_add_manual_flight_record
 from .ui_inputs_store import (
@@ -170,6 +170,10 @@ class FlightDashboardConfirmAddPreviewButton(ButtonEntity):
             return
 
         if not preview.get("ready"):
+            return
+
+        if preview.get("legs"):
+            await self.hass.services.async_call(DOMAIN, SERVICE_CONFIRM_ADD, {}, blocking=True)
             return
 
         flight = preview.get("flight")

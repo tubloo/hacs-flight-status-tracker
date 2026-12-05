@@ -66,6 +66,8 @@ Travel activity sensors count newly saved flights and accumulate great-circle ro
 
 Workflow: set airline + number + date -> press **Search/Preview** -> press **Add Flight**.
 
+If a flight number has multiple matching legs, select the legs you want to save. Enter a departure airport before **Search** to limit the results to flights from that airport. Travellers and notes apply to every selected leg.
+
 For a detailed walkthrough and troubleshooting, see `docs/guide.md`.
 
 ## Configuration Notes
@@ -159,6 +161,7 @@ If a card is not listed in HACS, add its GitHub repo under **HACS > Frontend > C
   
 ## Upgrade Notes
 
+- `v2.2.19`: Select and save multiple legs for the same flight number from one preview. Use companion cards `v1.1.18` for the leg chooser.
 - `v2.2.18`: Allow AeroDataBox flight previews with a matching estimated departure when the schedule is missing. A later AeroDataBox refresh fills in a newly available schedule on the same saved flight.
 - `v2.2.17`: AeroDataBox preview retries a missed flight-number lookup with the provider's default date search and matches the selected local departure date and, when supplied, departure airport.
 - `v2.2.16`: Fixed compact flight queries such as `AI2817` so the full flight number reaches the schedule provider.

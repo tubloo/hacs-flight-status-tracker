@@ -160,6 +160,66 @@ def _matches_requested_date(flight: dict[str, Any], requested_date: str) -> bool
     return dep_date == req
 
 
+def _schedule_result(
+    details: Any,
+    provider: str,
+    airline_code: str,
+    flight_number: str,
+    date_str: str,
+    include_matches: bool,
+) -> dict[str, Any] | None:
+    if not isinstance(details, dict) or details.get("error"):
+        return None
+    candidates = [details]
+    if include_matches:
+        candidates.extend(details.get("schedule_matches") or [])
+
+    flights = {}
+    for candidate in candidates:
+        candidate_airline = candidate.get("airline_code") if provider == "aerodatabox" else None
+        flight = {
+            "schema_version": 3,
+            "source": "manual",
+            "flight_key": None,
+            "airline_code": candidate_airline or airline_code,
+            "flight_number": flight_number,
+            "airline_name": candidate.get("airline_name"),
+            "airline_logo_url": candidate.get("airline_logo_url"),
+            "aircraft_type": candidate.get("aircraft_type"),
+            "aircraft_image_url": candidate.get("aircraft_image_url"),
+            "travellers": [],
+            "status_state": _normalize_status_state(candidate.get("state"), provider),
+            "notes": None,
+        }
+        for side in ("dep", "arr"):
+            flight[side] = {
+                "airport": {
+                    "iata": candidate.get(f"{side}_iata"),
+                    "name": candidate.get(f"{side}_airport_name"),
+                    "city": candidate.get(f"{side}_airport_city"),
+                    "tz": candidate.get(f"{side}_tz"),
+                    "tz_short": None,
+                },
+                "scheduled": candidate.get(f"{side}_scheduled"),
+                "estimated": candidate.get(f"{side}_estimated"),
+                "actual": candidate.get(f"{side}_actual"),
+                "terminal": candidate.get(f"terminal_{side}"),
+                "gate": candidate.get(f"gate_{side}"),
+            }
+        if provider == "aerodatabox":
+            flight["dep"]["scheduled_local"] = candidate.get("dep_scheduled_local")
+        norm = _normalize_flight_times(flight)
+        if _matches_requested_date(norm, date_str):
+            route = (candidate.get("dep_iata"), candidate.get("arr_iata"))
+            flights.setdefault(route, norm)
+    if not flights:
+        return None
+    result: dict[str, Any] = {"flight": next(iter(flights.values())), "provider": provider}
+    if len(flights) > 1:
+        result["matches"] = list(flights.values())
+    return result
+
+
 async def lookup_schedule(
     hass: HomeAssistant,
     options: dict[str, Any],
@@ -168,6 +228,8 @@ async def lookup_schedule(
     dep_airport: str | None = None,
     arr_airport: str | None = None,
     log_errors: bool = True,
+    *,
+    include_matches: bool = False,
 ) -> dict[str, Any]:
     """Lookup a flight schedule and return a canonical flight dict.
 
@@ -240,53 +302,11 @@ async def lookup_schedule(
                 flow="schedule",
                 outcome=_outcome_from_error(details.get("error") if isinstance(details, dict) else None),
             )
-            if isinstance(details, dict) and not details.get("error"):
-                flight = {
-                    "schema_version": 3,
-                    "source": "manual",
-                    "flight_key": None,
-                    "airline_code": details.get("airline_code") or airline_code,
-                    "flight_number": flight_number,
-                    "airline_name": details.get("airline_name"),
-                    "airline_logo_url": details.get("airline_logo_url"),
-                    "aircraft_type": details.get("aircraft_type"),
-                    "aircraft_image_url": details.get("aircraft_image_url"),
-                    "travellers": [],
-                    "status_state": _normalize_status_state(details.get("state"), "aerodatabox"),
-                    "notes": None,
-                    "dep": {
-                        "airport": {
-                            "iata": details.get("dep_iata"),
-                            "name": details.get("dep_airport_name"),
-                            "city": details.get("dep_airport_city"),
-                            "tz": details.get("dep_tz"),
-                            "tz_short": None,
-                        },
-                        "scheduled": details.get("dep_scheduled"),
-                        "scheduled_local": details.get("dep_scheduled_local"),
-                        "estimated": details.get("dep_estimated"),
-                        "actual": details.get("dep_actual"),
-                        "terminal": details.get("terminal_dep"),
-                        "gate": details.get("gate_dep"),
-                    },
-                    "arr": {
-                        "airport": {
-                            "iata": details.get("arr_iata"),
-                            "name": details.get("arr_airport_name"),
-                            "city": details.get("arr_airport_city"),
-                            "tz": details.get("arr_tz"),
-                            "tz_short": None,
-                        },
-                        "scheduled": details.get("arr_scheduled"),
-                        "estimated": details.get("arr_estimated"),
-                        "actual": details.get("arr_actual"),
-                        "terminal": details.get("terminal_arr"),
-                        "gate": details.get("gate_arr"),
-                    },
-                }
-                norm = _normalize_flight_times(flight)
-                if _matches_requested_date(norm, date_str):
-                    return {"flight": norm, "provider": "aerodatabox"}
+            result = _schedule_result(
+                details, "aerodatabox", airline_code, flight_number, date_str, include_matches,
+            )
+            if result:
+                return result
             if isinstance(details, dict) and details.get("error") in ("rate_limited", "quota_exceeded"):
                 reason = details.get("error")
                 block_for = details.get("retry_after") or (24 * 60 * 60 if reason == "quota_exceeded" else 900)
@@ -328,7 +348,8 @@ async def lookup_schedule(
                             "airport": {"iata": dep_airport},
                         },
                         "arr": {"airport": {"iata": arr_airport}},
-                    }
+                    },
+                    for_schedule=include_matches,
                 )
                 details = st.details if st else None
             except Exception as e:
@@ -339,50 +360,11 @@ async def lookup_schedule(
                 flow="schedule",
                 outcome=_outcome_from_error(details.get("error") if isinstance(details, dict) else None),
             )
-            if isinstance(details, dict) and not details.get("error"):
-                dep_sched = details.get("dep_scheduled")
-                arr_sched = details.get("arr_scheduled")
-                dep_iata = details.get("dep_iata") or None
-                arr_iata = details.get("arr_iata") or None
-                flight = {
-                    "schema_version": 3,
-                    "source": "manual",
-                    "flight_key": None,
-                    "airline_code": airline_code,
-                    "flight_number": flight_number,
-                    "airline_name": details.get("airline_name"),
-                    "airline_logo_url": details.get("airline_logo_url"),
-                    "aircraft_type": details.get("aircraft_type"),
-                    "aircraft_image_url": details.get("aircraft_image_url"),
-                    "travellers": [],
-                    "status_state": _normalize_status_state(details.get("state"), "flightapi"),
-                    "notes": None,
-                    "dep": {
-                        "airport": {"iata": dep_iata, "name": None, "city": None, "tz": details.get("dep_tz"), "tz_short": None},
-                        "scheduled": dep_sched,
-                        "estimated": details.get("dep_estimated"),
-                        "actual": details.get("dep_actual"),
-                        "terminal": details.get("terminal_dep"),
-                        "gate": details.get("gate_dep"),
-                    },
-                    "arr": {
-                        "airport": {"iata": arr_iata, "name": None, "city": None, "tz": details.get("arr_tz"), "tz_short": None},
-                        "scheduled": arr_sched,
-                        "estimated": details.get("arr_estimated"),
-                        "actual": details.get("arr_actual"),
-                        "terminal": details.get("terminal_arr"),
-                        "gate": details.get("gate_arr"),
-                    },
-                }
-                norm = _normalize_flight_times(flight)
-                if not _matches_requested_date(norm, date_str):
-                    _LOGGER.debug(
-                        "FlightAPI candidate date mismatch requested=%s dep_local=%s; trying next provider",
-                        date_str,
-                        _departure_local_date(norm),
-                    )
-                else:
-                    return {"flight": norm, "provider": "flightapi"}
+            result = _schedule_result(
+                details, "flightapi", airline_code, flight_number, date_str, include_matches,
+            )
+            if result:
+                return result
             if isinstance(details, dict) and details.get("error") in ("rate_limited", "quota_exceeded"):
                 reason = details.get("error")
                 block_for = details.get("retry_after") or (24 * 60 * 60 if reason == "quota_exceeded" else 900)

@@ -17,6 +17,7 @@ from .const import (
     SERVICE_PRUNE_LANDED,
     SERVICE_PREVIEW_FLIGHT,
     SERVICE_CONFIRM_ADD,
+    SERVICE_SELECT_PREVIEW_LEGS,
     SERVICE_CLEAR_PREVIEW,
     SERVICE_ADD_FLIGHT,
 )
@@ -86,6 +87,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             SERVICE_PRUNE_LANDED,
             SERVICE_PREVIEW_FLIGHT,
             SERVICE_CONFIRM_ADD,
+            SERVICE_SELECT_PREVIEW_LEGS,
             SERVICE_CLEAR_PREVIEW,
             SERVICE_ADD_FLIGHT,
         ):

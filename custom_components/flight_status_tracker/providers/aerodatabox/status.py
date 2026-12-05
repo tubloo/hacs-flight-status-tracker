@@ -200,16 +200,11 @@ class AeroDataBoxStatusProvider:
         *,
         require_airport_match: bool = False,
     ) -> dict[str, Any] | None:
-        def iata(m: dict[str, Any], key: str) -> str:
-            obj = ((m.get(key) or {}).get("airport") or {})
-            v = obj.get("iata")
-            return str(v or "").strip().upper()
-
         filtered = [
             it
             for it in items
-            if (not dep_filter or iata(it, "departure") == dep_filter)
-            and (not arr_filter or iata(it, "arrival") == arr_filter)
+            if (not dep_filter or cls._movement_iata(it, "departure") == dep_filter)
+            and (not arr_filter or cls._movement_iata(it, "arrival") == arr_filter)
         ]
         pool = filtered if filtered or require_airport_match else items
 
@@ -342,6 +337,25 @@ class AeroDataBoxStatusProvider:
                 )
             return None
 
+        details = self._details_from_flight(best, airline)
+        if for_schedule:
+            matches = [
+                self._details_from_flight(item, airline)
+                for item in payload_items
+                if item is not best
+                and (not dep_filter or self._movement_iata(item, "departure") == dep_filter)
+                and (not arr_filter or self._movement_iata(item, "arrival") == arr_filter)
+            ]
+            if matches:
+                details["schedule_matches"] = matches
+        return FlightStatus(provider="aerodatabox", state=details["state"], details=details)
+
+    @staticmethod
+    def _movement_iata(item: dict[str, Any], side: str) -> str:
+        airport = (item.get(side) or {}).get("airport") or {}
+        return str(airport.get("iata") or "").strip().upper()
+
+    def _details_from_flight(self, best: dict[str, Any], airline: str) -> dict[str, Any]:
         dep = best.get("departure") or {}
         arr = best.get("arrival") or {}
         dep_air = dep.get("airport") or {}
@@ -415,7 +429,7 @@ class AeroDataBoxStatusProvider:
         }
         if pos:
             details["position"] = {k: v for k, v in pos.items() if v is not None}
-        return FlightStatus(provider="aerodatabox", state=details["state"], details=details)
+        return details
 
     @staticmethod
     def _retry_wait_seconds(retry_after: str | None, attempt: int) -> float:

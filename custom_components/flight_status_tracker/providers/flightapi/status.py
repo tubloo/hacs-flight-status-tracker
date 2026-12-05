@@ -234,7 +234,9 @@ class FlightAPIStatusProvider:
         self.hass = hass
         self.api_key = api_key.strip()
 
-    async def async_get_status(self, flight: dict[str, Any]) -> FlightStatus | None:
+    async def async_get_status(
+        self, flight: dict[str, Any], *, for_schedule: bool = False
+    ) -> FlightStatus | None:
         airline = (flight.get("airline_code") or "").strip().upper()
         number = str(flight.get("flight_number") or "").strip()
         if not airline or not number:
@@ -363,26 +365,26 @@ class FlightAPIStatusProvider:
                 if (not dep_filter or (s.get("dep_iata") or "").upper() == dep_filter)
                 and (not arr_filter or (s.get("arr_iata") or "").upper() == arr_filter)
             ]
-            candidates = filtered if filtered else segments
-            # If still multiple and no disambiguation, pick the first segment (earliest)
-            # Sort by departure time when available to keep deterministic choice
-            def _sort_key(s):
-                t = s.get("dep_time") or ""
-                return t
-            chosen = sorted(candidates, key=_sort_key)[0]
-            # FlightAPI "departureTime"/"arrivalTime" are local times without a trusted tz.
-            # Return naive ISO; later normalization uses airport tz.
-            dep_sched = _parse_human_time_naive(chosen.get("dep_time"), base_date)
-            arr_sched = _parse_human_time_naive(chosen.get("arr_time"), base_date)
-            details = {
-                "provider": "flightapi",
-                "state": (chosen.get("status") or "unknown"),
-                "dep_scheduled": dep_sched,
-                "arr_scheduled": arr_sched,
-                "dep_iata": chosen.get("dep_iata"),
-                "arr_iata": chosen.get("arr_iata"),
-                "airline_name": chosen.get("airline_name"),
-            }
+            candidates = filtered if filtered or for_schedule else segments
+            if not candidates:
+                return None
+
+            def _segment_details(segment: dict[str, Any]) -> dict[str, Any]:
+                # These times are airport-local. The preview adds the airport time zones.
+                return {
+                    "provider": "flightapi",
+                    "state": segment.get("status") or "unknown",
+                    "dep_scheduled": _parse_human_time_naive(segment.get("dep_time"), base_date),
+                    "arr_scheduled": _parse_human_time_naive(segment.get("arr_time"), base_date),
+                    "dep_iata": segment.get("dep_iata"),
+                    "arr_iata": segment.get("arr_iata"),
+                    "airline_name": segment.get("airline_name"),
+                }
+
+            candidates.sort(key=lambda segment: segment.get("dep_time") or "")
+            details = _segment_details(candidates[0])
+            if for_schedule and len(candidates) > 1:
+                details["schedule_matches"] = [_segment_details(segment) for segment in candidates[1:]]
             return FlightStatus(provider="flightapi", state=details["state"], details=details)
 
         if not dep_obj and not arr_obj:
@@ -393,9 +395,9 @@ class FlightAPIStatusProvider:
         arr_iata = (arr_obj or {}).get("airportCode")
         dep_filter = ((dep.get("airport") or {}).get("iata") or "").strip().upper()
         arr_filter = (((flight.get("arr") or {}).get("airport") or {}).get("iata") or "").strip().upper()
-        if dep_filter and dep_iata and dep_iata.strip().upper() != dep_filter:
+        if dep_filter and (dep_iata or for_schedule) and (dep_iata or "").strip().upper() != dep_filter:
             return None
-        if arr_filter and arr_iata and arr_iata.strip().upper() != arr_filter:
+        if arr_filter and (arr_iata or for_schedule) and (arr_iata or "").strip().upper() != arr_filter:
             return None
         dep_tz_from_airport = None
         arr_tz_from_airport = None

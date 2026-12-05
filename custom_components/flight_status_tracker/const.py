@@ -32,6 +32,7 @@ SERVICE_PRUNE_LANDED = "prune_landed"
 # --- Service names: preview flow ---
 SERVICE_PREVIEW_FLIGHT = "preview_flight"
 SERVICE_CONFIRM_ADD = "confirm_add"
+SERVICE_SELECT_PREVIEW_LEGS = "select_preview_legs"
 SERVICE_CLEAR_PREVIEW = "clear_preview"
 SERVICE_ADD_FLIGHT = "add_flight"
 

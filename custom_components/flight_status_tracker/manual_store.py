@@ -10,6 +10,7 @@ Manual records are stored in canonical schema form (dep/arr blocks).
 """
 from __future__ import annotations
 
+from asyncio import Lock
 from datetime import datetime
 from typing import Any
 
@@ -77,7 +78,7 @@ def _get_include_past_hours(hass: HomeAssistant) -> int:
         return 24
 
 
-def _validate_add_window(hass: HomeAssistant, flight: dict[str, Any]) -> None:
+def validate_manual_flight_window(hass: HomeAssistant, flight: dict[str, Any]) -> None:
     state = _normalize_status_state(flight.get("status_state"), None)
     if state in ("Arrived", "Cancelled", "Landed"):
         if state == "Arrived":
@@ -211,8 +212,6 @@ async def async_add_manual_flight(
     arr_airport_lon: Any = None,
     record_details: dict[str, Any] | None = None,
 ) -> str:
-    flights = await async_list_manual_flights(hass)
-
     airline_code = str(airline_code).strip().upper()
     flight_number = str(flight_number).strip()
     dep_airport = str(dep_airport).strip().upper()
@@ -233,10 +232,7 @@ async def async_add_manual_flight(
     dep_date = dep_iso[:10]  # YYYY-MM-DD
     flight_key = _mk_flight_key(airline_code, flight_number, dep_airport, dep_date)
 
-    # Upsert behavior
-    existing_idx = next((i for i, f in enumerate(flights) if f.get("flight_key") == flight_key), None)
-
-    rec: dict[str, Any] = {
+    record = {
         "source": "manual",
         "flight_key": flight_key,
         "airline_code": airline_code,
@@ -271,41 +267,83 @@ async def async_add_manual_flight(
         "notes": notes,
         **(record_details or {}),
     }
-
-    if existing_idx is None:
-        flights.append(rec)
-    else:
-        flights[existing_idx] = {**flights[existing_idx], **rec}
-
-    await async_save_manual_flights(hass, flights)
-    if existing_idx is None:
-        await async_record_saved_flight(hass, rec)
+    await _async_upsert_manual_records(hass, [record])
     return flight_key
 
 
+async def _async_upsert_manual_records(hass: HomeAssistant, records: list[dict[str, Any]]) -> None:
+    lock = hass.data.setdefault(DOMAIN, {}).setdefault("manual_add_lock", Lock())
+    new_records = []
+    async with lock:
+        flights = list(await async_list_manual_flights(hass))
+        indices = {flight.get("flight_key"): index for index, flight in enumerate(flights)}
+        for record in records:
+            key = record["flight_key"]
+            if key in indices:
+                index = indices[key]
+                flights[index] = {**flights[index], **record}
+            else:
+                indices[key] = len(flights)
+                flights.append(record)
+                new_records.append(record)
+        await async_save_manual_flights(hass, flights)
+    for record in new_records:
+        await async_record_saved_flight(hass, record)
+
+
 async def async_add_manual_flight_record(hass: HomeAssistant, flight: dict[str, Any]) -> str:
-    """Add a manual flight from a canonical flight dict.
+    """Add a manual flight from a canonical flight dict."""
+    return (await async_add_manual_flight_records(hass, [flight]))[0]
 
-    Expected input is the canonical schema v3 flight object.
-    """
-    airline_code = flight.get("airline_code") or ""
-    flight_number = flight.get("flight_number") or ""
-    dep_airport = _get_nested(flight, "dep", "airport", "iata") or ""
-    arr_airport = _get_nested(flight, "arr", "airport", "iata") or ""
-    dep_sched = _best_time(flight.get("dep"))
-    arr_sched = _best_time(flight.get("arr"))
 
-    _validate_add_window(hass, flight)
+async def async_add_manual_flight_records(
+    hass: HomeAssistant, flights: list[dict[str, Any]]
+) -> list[str]:
+    """Validate all selected legs and write them together."""
+    records = []
+    keys = set()
+    for flight in flights:
+        try:
+            record = _manual_record(hass, flight)
+            key = record["flight_key"]
+            if key in keys:
+                raise ValueError("These flights share the same saved identity. Add one of them.")
+        except ValueError as err:
+            if len(flights) == 1:
+                raise
+            dep = _get_nested(flight, "dep", "airport", "iata") or "?"
+            arr = _get_nested(flight, "arr", "airport", "iata") or "?"
+            raise ValueError(f"{dep} → {arr}: {err}") from err
+        keys.add(key)
+        records.append(record)
 
-    if not airline_code or not flight_number or not dep_airport or not arr_airport:
+    await _async_upsert_manual_records(hass, records)
+    for flight, record in zip(flights, records, strict=True):
+        status = flight.get("status")
+        if isinstance(status, dict) and status:
+            await async_seed_status_cache(
+                hass, record["flight_key"], status, updated_at=flight.get("status_updated_at"),
+            )
+    return [record["flight_key"] for record in records]
+
+
+def _manual_record(hass: HomeAssistant, flight: dict[str, Any]) -> dict[str, Any]:
+    airline_code = str(flight.get("airline_code") or "").strip().upper()
+    flight_number = str(flight.get("flight_number") or "").strip()
+    dep = flight.get("dep") or {}
+    arr = flight.get("arr") or {}
+    dep_airport = str((dep.get("airport") or {}).get("iata") or "").strip().upper()
+    arr_airport = str((arr.get("airport") or {}).get("iata") or "").strip().upper()
+    validate_manual_flight_window(hass, flight)
+    if not all((airline_code, flight_number, dep_airport, arr_airport)):
         raise ValueError("airline_code, flight_number, dep_airport, and arr_airport are required")
+    dep_iso = _as_iso_utc(_parse_dt(_best_time(dep)))
+    if not dep_iso:
+        raise ValueError("dep_scheduled is required and must be a valid datetime")
 
-    dep_air = (flight.get("dep") or {}).get("airport") or {}
-    arr_air = (flight.get("arr") or {}).get("airport") or {}
-
-    # Persist the original time fields in the initial write. The best
-    # available timestamps above anchor validation and identity only.
-    record_details = {
+    # The best departure timestamp anchors the existing key. Store the
+    # scheduled, estimated, and actual timestamps in their original fields.
+    details = {
         key: flight[key]
         for key in (
             "status_state", "status", "status_updated_at",
@@ -315,47 +353,21 @@ async def async_add_manual_flight_record(hass: HomeAssistant, flight: dict[str, 
         )
         if key in flight
     }
-    for side in ("dep", "arr"):
-        if isinstance(flight.get(side), dict):
-            record_details[side] = dict(flight[side])
-
-    flight_key = await async_add_manual_flight(
-        hass,
-        airline_code=airline_code,
-        flight_number=flight_number,
-        dep_airport=dep_airport,
-        arr_airport=arr_airport,
-        dep_scheduled=dep_sched,
-        arr_scheduled=arr_sched,
-        travellers=flight.get("travellers"),
-        notes=flight.get("notes"),
-        airline_name=flight.get("airline_name"),
-        airline_logo_url=flight.get("airline_logo_url"),
-        aircraft_image_url=flight.get("aircraft_image_url"),
-        aircraft_type=flight.get("aircraft_type"),
-        dep_airport_name=dep_air.get("name"),
-        dep_airport_city=dep_air.get("city"),
-        dep_airport_tz=dep_air.get("tz"),
-        dep_airport_lat=dep_air.get("lat"),
-        dep_airport_lon=dep_air.get("lon"),
-        arr_airport_name=arr_air.get("name"),
-        arr_airport_city=arr_air.get("city"),
-        arr_airport_tz=arr_air.get("tz"),
-        arr_airport_lat=arr_air.get("lat"),
-        arr_airport_lon=arr_air.get("lon"),
-        record_details=record_details,
-    )
-
-    status = flight.get("status")
-    if isinstance(status, dict) and status:
-        await async_seed_status_cache(
-            hass,
-            flight_key,
-            status,
-            updated_at=flight.get("status_updated_at"),
-        )
-
-    return flight_key
+    return {
+        "source": "manual",
+        "flight_key": _mk_flight_key(airline_code, flight_number, dep_airport, dep_iso[:10]),
+        "airline_code": airline_code,
+        "flight_number": flight_number,
+        "airline_name": flight.get("airline_name"),
+        "airline_logo_url": flight.get("airline_logo_url"),
+        "aircraft_image_url": flight.get("aircraft_image_url"),
+        "aircraft_type": flight.get("aircraft_type"),
+        "dep": dict(dep),
+        "arr": dict(arr),
+        "travellers": _normalize_travellers(flight.get("travellers")),
+        "notes": flight.get("notes"),
+        **details,
+    }
 
 
 async def async_update_manual_flight(
