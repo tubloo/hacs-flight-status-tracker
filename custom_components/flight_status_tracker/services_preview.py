@@ -34,7 +34,7 @@ from .const import (
     SIGNAL_PREVIEW_UPDATED,
 )
 from .manual_store import async_add_manual_flight_record
-from .schedule_lookup import lookup_schedule
+from .schedule_lookup import lookup_schedule, parse_flight_query
 from .directory import airline_logo_url, get_airport, get_airline, normalize_airline_name, upsert_airline_aircraft_image
 from .tz_short import tz_short_name
 from .preview_store import async_get_preview, async_set_preview
@@ -73,22 +73,6 @@ SERVICE_SCHEMA_PREVIEW = vol.Schema(
     },
     extra=vol.ALLOW_EXTRA,
 )
-
-
-def _parse_query(query: str | None) -> tuple[str | None, str | None]:
-    """Parse an airline+flight query like 'AI 157' or 'AI157'."""
-    q = (query or "").strip().upper()
-    if not q:
-        return None, None
-    q = q.replace("-", " ").replace("/", " ")
-    # Prefer explicit space-separated input to avoid 2/3-char ambiguity
-    m = re.match(r"^([A-Z0-9]{2,3})\s+([0-9]{1,4}[A-Z]?)$", q)
-    if m:
-        return m.group(1), m.group(2)
-    m = re.match(r"^([A-Z0-9]{2,3})\s*([0-9]{1,4}[A-Z]?)$", q.replace(" ", ""))
-    if m:
-        return m.group(1), m.group(2)
-    return None, None
 
 
 def _norm_travellers(val: Any) -> list[str]:
@@ -246,7 +230,7 @@ async def async_register_preview_services(
         flight_number = str(call.data.get("flight_number", "")).strip()
         dep_airport = str(call.data.get("dep_airport", "")).strip().upper() or None
         if not airline or not flight_number:
-            q_airline, q_fnum = _parse_query(call.data.get("query"))
+            q_airline, q_fnum = parse_flight_query(call.data.get("query"))
             airline = airline or (q_airline or "")
             flight_number = flight_number or (q_fnum or "")
         date_str = str(call.data.get("date", "")).strip()
@@ -556,7 +540,7 @@ async def async_register_preview_services(
         flight_number = str(call.data.get("flight_number", "")).strip()
         dep_airport = str(call.data.get("dep_airport", "")).strip().upper() or None
         if not airline or not flight_number:
-            q_airline, q_fnum = _parse_query(call.data.get("query"))
+            q_airline, q_fnum = parse_flight_query(call.data.get("query"))
             airline = airline or (q_airline or "")
             flight_number = flight_number or (q_fnum or "")
         date_str = str(call.data.get("date", "")).strip()

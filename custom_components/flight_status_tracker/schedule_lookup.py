@@ -45,7 +45,7 @@ def _outcome_from_error(err: Any) -> str:
         return e
     return "error"
 
-def _parse_query(query: str) -> tuple[str | None, str | None]:
+def parse_flight_query(query: str | None) -> tuple[str | None, str | None]:
     """Return (airline_code, flight_number). Accept 'AI 157', 'AI157', 'AF-2'."""
     q = (query or "").strip().upper()
     if not q:
@@ -55,7 +55,9 @@ def _parse_query(query: str) -> tuple[str | None, str | None]:
     m = re.match(r"^([A-Z0-9]{2,3})\s+([0-9]{1,4}[A-Z]?)$", q)
     if m:
         return m.group(1), m.group(2)
-    m = re.match(r"^([A-Z0-9]{2,3})\s*([0-9]{1,4}[A-Z]?)$", q.replace(" ", ""))
+    # Compact ICAO codes have three letters. A digit after a two-character
+    # IATA code belongs to the flight number.
+    m = re.match(r"^([A-Z]{3}|[A-Z0-9]{2})([0-9]{1,4}[A-Z]?)$", q.replace(" ", ""))
     if m:
         return m.group(1), m.group(2)
     return None, None
@@ -166,7 +168,7 @@ async def lookup_schedule(
     Uses configured providers in preferred order, returning a minimal
     schema v3 flight object suitable for preview/add flows.
     """
-    airline_code, flight_number = _parse_query(query)
+    airline_code, flight_number = parse_flight_query(query)
     if not airline_code or not flight_number:
         return {"error": "bad_query", "hint": "Use e.g. 'AI 157' or 'AI157'."}
 

@@ -72,6 +72,7 @@ For a detailed walkthrough and troubleshooting, see `docs/guide.md`.
 
 - **Schedule provider** is used for preview/add (must return scheduled times).
 - Schedule lookup is **strict**: only the selected schedule provider is used (no cross-provider fallback).
+- Service calls using `query` accept spaced or compact flight numbers, such as `AI 2817` or `AI2817`.
 - **Status provider** is used for live status updates.
 - Provider timestamps are normalized to UTC internally.
 - Preview payloads expose both airport-local (`*_local`) and Home Assistant-local (`*_viewer_local`) timestamps for UI rendering.
@@ -156,6 +157,7 @@ If a card is not listed in HACS, add its GitHub repo under **HACS > Frontend > C
   
 ## Upgrade Notes
 
+- `v2.2.16`: Fixed compact flight queries such as `AI2817` so the full flight number reaches the schedule provider.
 - `v2.2.13`: Preview/search now exposes Home Assistant-local `*_viewer_local` timestamps for UI rendering while preserving existing airport-local `*_local` fields for flight matching and status logic.
 - `v2.1.9`: Stability pass for flicker: tightened meaningful-change gating to ignore volatile timestamp/progress fields and added write-gating for selected/binary/select/helper sensors so no-op refresh cycles stop publishing redundant state updates.
 - `v2.1.8`: Further reduced Lovelace flicker by excluding volatile timestamp/age fields (`status_updated_at`, `ui.updated_*`, `ui.position_age_min`) from flight/list change signatures so timestamp-only churn no longer forces card rerenders.
